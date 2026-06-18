@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Auto Question Capture</title>
+    <style>
+        body { font-family: sans-serif; text-align: center; padding: 10px; background: #111; color: #eee; }
+        video { width: 100%; max-width: 480px; border-radius: 8px; }
+        canvas { display: none; }
+        #status { margin: 10px; padding: 10px; border-radius: 5px; background: #222; }
+        .capturing { border: 3px solid #0f0; }
+        .idle { border: 3px solid #f00; }
+        button { padding: 12px 24px; font-size: 16px; margin: 5px; border-radius: 5px; border: none; cursor: pointer; }
+        #startBtn { background: #0a0; color: white; }
+        #stopBtn { background: #a00; color: white; }
+        #recordBtn { background: #e67e22; color: white; width:100%; padding:18px; font-size:20px;}
+        #stopRecordBtn { background: #a00; color: white; width:100%; padding:18px; font-size:20px;}
+        .section { margin: 15px 0; padding: 15px; background: #1a1a2e; border-radius: 8px; }
+        hr { border-color: #333; margin: 20px 0; }
+    </style>
+</head>
+<body>
+<h2>Auto Question Capture</h2>
+
+<!-- Camera Section -->
+<div class="section">
+    <h3>Camera Mode</h3>
+    <video id="video" autoplay playsinline></video>
+    <canvas id="canvas"></canvas>
+    <br>
+    <button id="startBtn" onclick="startCapture()">Start Auto-Capture</button>
+    <button id="stopBtn" onclick="stopCapture()">Stop</button>
+    <br>
+    <label>Interval (sec): <input id="interval" type="number" value="20" min="10" max="60" style="width:50px"></label>
+</div>
+
+<hr>
+
+<!-- Audio Section -->
+<div class="section">
+    <h3>Audio Mode</h3>
+    <button id="recordBtn" onclick="startRecording()">Record Question</button>
+    <br>
+    <br>
+    <br>
+    <br>
+    <button id="stopRecordBtn" onclick="stopRecording()" disabled>Stop & Send</button>
+    <div id="audioStatus" style="margin-top:10px; color:#8b949e;">Press Record to ask a question via voice.</div>
+</div>
+
+<div id="status">Ready.</div>
+<div id="lastAnswer" style="margin-top:15px; padding:10px; background:#1a1a2e; border-radius:5px; text-align:left; white-space:pre-wrap;"></div>
+
+<script>
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('canvas');
+    const status = document.getElementById('status');
+    const lastAnswer = document.getElementById('lastAnswer');
+    let timer = null;
+    let previousImageData = null;
+    let isSending = false;
+
+    // ===== CAMERA =====
+    let cameraStream = null;
+
+    function checkSecureContext() {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+            const msg = 'Camera/Mic blocked: page not secure. Go to chrome://flags/#unsafely-treat-insecure-origin-as-secure and add ' + window.location.origin;
+            status.textContent = msg;
+            alert(msg);
+            return false;
+        }
+        return true;
+    }
+
+    function initCamera() {
+        if (cameraStream) return Promise.resolve();
+        if (!checkSecureContext()) return Promise.reject(new Error('Insecure context'));
+        return navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } })
+            .then(stream => { cameraStream = stream; video.srcObject = stream; });
+    }
+
+    function captureFrame() {
+        if (isSending) {
+            status.textContent = '⏳ Waiting for previous response...';
+            return;
+        }
+
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(video, 0, 0);
+
+        const currentData = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+        if (previousImageData && !hasChanged(previousImageData, currentData)) {
+            status.textContent = '⏳ No change detected, skipping...';
+            return;
+        }
+        previousImageData = currentData;
+
+        isSending = true;
+        canvas.toBlob(blob => {
+            const formData = new FormData();
+            formData.append('image', blob, 'question.jpg');
+            status.textContent = '📤 Sending image...';
+
+            fetch('/question', { method: 'POST', body: formData })
+                .then(r => r.json())
+                .then(data => {
+                    isSending = false;
+                    if (data.status === 'processed') {
+                        status.textContent = '✅ Answer received!';
+                        lastAnswer.textContent = '❓ ' + (data.question || '') + '\n\n💡 ' + data.answer;
+                    } else {
+                        status.textContent = '❌ Error: ' + data.message;
+                    }
+                })
+                .catch(e => { isSending = false; status.textContent = '❌ Network error: ' + e.message; });
+        }, 'image/jpeg', 0.8);
+    }
+
+    function hasChanged(prev, curr) {
+        let diff = 0;
+        const sampleSize = Math.floor(prev.length / 4000);
+        for (let i = 0; i < prev.length; i += sampleSize * 4) {
+            diff += Math.abs(prev[i] - curr[i]);
+            diff += Math.abs(prev[i+1] - curr[i+1]);
+            diff += Math.abs(prev[i+2] - curr[i+2]);
+        }
+        return (diff / (prev.length / sampleSize)) > 50;
+    }
+
+    function startCapture() {
+        initCamera().then(() => {
+            const sec = parseInt(document.getElementById('interval').value) || 3;
+            timer = setInterval(captureFrame, sec * 1000);
+            status.textContent = '🟢 Auto-capturing every ' + sec + 's...';
+            video.classList.add('capturing');
+            video.classList.remove('idle');
+        }).catch(err => { status.textContent = '❌ Camera error: ' + err.message; });
+    }
+
+    function stopCapture() {
+        clearInterval(timer);
+        timer = null;
+        status.textContent = '🔴 Stopped.';
+        video.classList.add('idle');
+        video.classList.remove('capturing');
+    }
+
+    // ===== AUDIO =====
+    let mediaRecorder = null;
+    let audioChunks = [];
+
+    function startRecording() {
+        if (!checkSecureContext()) return;
+        navigator.mediaDevices.getUserMedia({ audio: true })
+            .then(stream => {
+                mediaRecorder = new MediaRecorder(stream);
+                audioChunks = [];
+
+                mediaRecorder.ondataavailable = e => { audioChunks.push(e.data); };
+                mediaRecorder.onstop = () => {
+                    const audioBlob = new Blob(audioChunks, { type: mediaRecorder.mimeType });
+                    sendAudio(audioBlob);
+                    stream.getTracks().forEach(t => t.stop());
+                };
+
+                mediaRecorder.start();
+                document.getElementById('recordBtn').disabled = true;
+                document.getElementById('stopRecordBtn').disabled = false;
+                document.getElementById('audioStatus').textContent = '🔴 Recording... Speak your question.';
+            })
+            .catch(err => {
+                document.getElementById('audioStatus').textContent = '❌ Mic error: ' + err.message;
+            });
+    }
+
+    function stopRecording() {
+        if (mediaRecorder && mediaRecorder.state === 'recording') {
+            mediaRecorder.stop();
+            document.getElementById('recordBtn').disabled = false;
+            document.getElementById('stopRecordBtn').disabled = true;
+            document.getElementById('audioStatus').textContent = '📤 Sending audio...';
+        }
+    }
+
+    function sendAudio(blob) {
+        const formData = new FormData();
+        formData.append('audio', blob, 'question.webm');
+
+        fetch('/question/audio', { method: 'POST', body: formData })
+            .then(r => r.json())
+            .then(data => {
+                if (data.status === 'processed') {
+                    document.getElementById('audioStatus').textContent = '✅ Answer received!';
+                    lastAnswer.textContent = '🎙️ ' + (data.question || '') + '\n\n💡 ' + data.answer;
+                } else {
+                    document.getElementById('audioStatus').textContent = '❌ Error: ' + data.message;
+                }
+            })
+            .catch(e => {
+                document.getElementById('audioStatus').textContent = '❌ Network error: ' + e.message;
+            });
+    }
+</script>
+</body>
+</html>
